@@ -55,7 +55,7 @@ class Evidnox:
             headers={
                 "X-API-Key": api_key,
                 "X-Organization-Id": organization_id,
-                "User-Agent": "evidnox-python/0.1.0",
+                "User-Agent": "evidnox-python/0.2.0",
             },
         )
         self.evidence = _EvidenceResource(self)

@@ -28,5 +28,8 @@ for result in run.results:
   status plus per-rule reasons, never a bare confidence number.
 - Trip helpers ingest evidence about trips **your** system operates;
   there is no booking/dispatch/routing client here by design.
+- Signed source requests (0.2.0): if your key has request signing
+  enabled, pass `signing_secret="evx_sig_…"` and every request is
+  HMAC-signed automatically (timestamp, method, path+query, body).
 
 Docs: https://evidnox.com/developers/quickstart · conventions: `docs/api.md`.
