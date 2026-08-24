@@ -17,6 +17,8 @@ routing client here and never will be.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import time
 import uuid
 from typing import Any
@@ -40,7 +42,12 @@ class Evidnox:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 15.0,
         transport: httpx.BaseTransport | None = None,
+        signing_secret: str | None = None,
     ) -> None:
+        # Signed-source mode: if the API key has request signing enabled
+        # (POST /api-keys/{id}/signing), pass the returned signing secret
+        # and every request is signed. Without it, such a key gets 401.
+        self._signing_secret = signing_secret
         self._http = httpx.Client(
             base_url=base_url,
             timeout=timeout,
@@ -82,7 +89,7 @@ class Evidnox:
         attempt = 0
         while True:
             try:
-                response = self._http.request(method, path, json=json, params=params, headers=headers)
+                response = self._send(method, path, json=json, params=params, headers=headers)
             except httpx.HTTPError as exc:
                 if retryable and attempt < _RETRIES:
                     time.sleep(_BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)])
@@ -102,6 +109,27 @@ class Evidnox:
                     body = {}
                 raise errors.for_response(response.status_code, body, _retry_after(response))
             return response
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None,
+        params: dict[str, Any] | None,
+        headers: dict[str, str] | None,
+    ) -> httpx.Response:
+        request = self._http.build_request(method, path, json=json, params=params, headers=headers)
+        if self._signing_secret is not None:
+            # Signature over the exact bytes and target the server will see:
+            # "{t}.{METHOD}.{path[?query]}.{sha256(body) hex}". Built fresh
+            # per attempt so a retried request never reuses a stale timestamp.
+            timestamp = str(int(time.time()))
+            target = request.url.raw_path.decode()
+            payload = f"{timestamp}.{method.upper()}.{target}.{hashlib.sha256(request.content).hexdigest()}"
+            mac = hmac.new(self._signing_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            request.headers["Evidnox-Request-Signature"] = f"t={timestamp},v1={mac}"
+        return self._http.send(request)
 
     # --- resources --------------------------------------------------------
 

@@ -138,3 +138,49 @@ def test_verification_run_is_explained_not_a_bare_score() -> None:
         run = client.evidence.verify("e1")
     assert run.resulting_status == "REQUIRES_REVIEW"
     assert run.results[0].reason == "No files uploaded."
+
+
+def test_signing_secret_signs_every_request_verifiably() -> None:
+    """The signature must verify against the exact target and bytes the
+    server receives — recomputed here from the captured request, the same
+    way backend app/api_keys/signing.py verifies it."""
+    import hashlib
+    import hmac
+    import time as _time
+
+    secret = "evx_sig_unit-test-secret"
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["signature"] = request.headers.get("Evidnox-Request-Signature")
+        seen["target"] = request.url.raw_path.decode()
+        seen["content"] = request.content
+        seen["method"] = request.method
+        return httpx.Response(200, json=[])
+
+    client = Evidnox(
+        "evx_test_k",
+        "org-1",
+        base_url="https://api.test/api/v1",
+        transport=httpx.MockTransport(handler),
+        signing_secret=secret,
+    )
+    with client:
+        client.evidence.list(status="VERIFIED")
+
+    assert seen["signature"] is not None
+    parts = dict(p.split("=", 1) for p in seen["signature"].split(","))
+    assert abs(_time.time() - int(parts["t"])) < 30
+    payload = f"{parts['t']}.{seen['method']}.{seen['target']}.{hashlib.sha256(seen['content']).hexdigest()}"
+    expected = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    assert parts["v1"] == expected
+    assert "?" in seen["target"]  # the query string is part of what was signed
+
+
+def test_no_signing_secret_means_no_signature_header() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "Evidnox-Request-Signature" not in request.headers
+        return httpx.Response(200, json=[])
+
+    with make_client(handler) as client:
+        client.evidence.list()
