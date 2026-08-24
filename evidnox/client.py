@@ -1,0 +1,218 @@
+"""The Evidnox client (delta prompt §25): small, sync, evidence-centric.
+
+    from evidnox import Evidnox
+
+    client = Evidnox(api_key="evx_test_…", organization_id="…")
+    record = client.evidence.create(project_id=…, evidence_type_id=…,
+                                    title="Site visit", payload={"order": "8812"})
+    run = client.evidence.verify(record.id)
+
+Design: httpx only; retries only where safe (network errors and 429 — on
+GETs always, on POSTs only when an Idempotency-Key makes the retry a
+no-op server-side); structured exceptions from the API's error codes;
+transport injectable for tests. Trip helpers ingest EVIDENCE about trips
+an external system operates — there is deliberately no booking/dispatch/
+routing client here and never will be.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+
+import httpx
+
+from . import errors
+from .models import Certificate, Evidence, ProofPackage, TripCase, VerificationRun
+
+DEFAULT_BASE_URL = "https://evidnox.com/api/v1"
+_RETRIES = 3
+_BACKOFF_SECONDS = [0.5, 2.0, 5.0]
+
+
+class Evidnox:
+    def __init__(
+        self,
+        api_key: str,
+        organization_id: str,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: float = 15.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._http = httpx.Client(
+            base_url=base_url,
+            timeout=timeout,
+            transport=transport,
+            headers={
+                "X-API-Key": api_key,
+                "X-Organization-Id": organization_id,
+                "User-Agent": "evidnox-python/0.1.0",
+            },
+        )
+        self.evidence = _EvidenceResource(self)
+        self.certificates = _CertificatesResource(self)
+        self.proof_packages = _ProofPackagesResource(self)
+        self.trips = _TripsResource(self)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> Evidnox:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # --- transport core ---------------------------------------------------
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        retryable: bool | None = None,
+    ) -> httpx.Response:
+        if retryable is None:
+            retryable = method == "GET" or bool(headers and "Idempotency-Key" in headers)
+        attempt = 0
+        while True:
+            try:
+                response = self._http.request(method, path, json=json, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                if retryable and attempt < _RETRIES:
+                    time.sleep(_BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)])
+                    attempt += 1
+                    continue
+                raise errors.EvidnoxError(f"network error: {exc}", code="NETWORK_ERROR") from exc
+            if response.status_code == 429 and retryable and attempt < _RETRIES:
+                retry_after = _retry_after(response)
+                time.sleep(retry_after if retry_after is not None else _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)])
+                attempt += 1
+                continue
+            if response.status_code >= 400:
+                body: object
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {}
+                raise errors.for_response(response.status_code, body, _retry_after(response))
+            return response
+
+    # --- resources --------------------------------------------------------
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    value = response.headers.get("Retry-After")
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+class _EvidenceResource:
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def create(
+        self,
+        *,
+        project_id: str,
+        evidence_type_id: str,
+        title: str,
+        payload: dict[str, Any] | None = None,
+        event_type: str | None = None,
+        occurred_at: str | None = None,
+        performed_by: str | None = None,
+        source_identifier: str | None = None,
+        idempotency_key: str | None = None,
+        **extra: Any,
+    ) -> Evidence:
+        """Idempotent by default: a key is generated per call object if you
+        don't pass one, so YOUR retry of this call must reuse your own key
+        to deduplicate — pass idempotency_key for retry-safe pipelines."""
+        body = {
+            "project_id": project_id,
+            "evidence_type_id": evidence_type_id,
+            "title": title,
+            "source": "api",
+            **({"payload": payload} if payload is not None else {}),
+            **({"event_type": event_type} if event_type else {}),
+            **({"occurred_at": occurred_at} if occurred_at else {}),
+            **({"performed_by": performed_by} if performed_by else {}),
+            **({"source_identifier": source_identifier} if source_identifier else {}),
+            **extra,
+        }
+        headers = {"Idempotency-Key": idempotency_key or f"evidnox-py-{uuid.uuid4()}"}
+        return Evidence.from_dict(self._c._request("POST", "/evidence", json=body, headers=headers).json())
+
+    def get(self, evidence_id: str) -> Evidence:
+        return Evidence.from_dict(self._c._request("GET", f"/evidence/{evidence_id}").json())
+
+    def list(self, **params: Any) -> list[Evidence]:
+        data = self._c._request("GET", "/evidence", params=params or None).json()
+        items = data["items"] if isinstance(data, dict) and "items" in data else data
+        return [Evidence.from_dict(e) for e in items]
+
+    def verify(self, evidence_id: str) -> VerificationRun:
+        return VerificationRun.from_dict(self._c._request("POST", f"/evidence/{evidence_id}/verify").json())
+
+    def audit(self, evidence_id: str) -> list[dict[str, Any]]:
+        return self._c._request("GET", f"/evidence/{evidence_id}/audit").json()
+
+
+class _CertificatesResource:
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def get_latest(self, evidence_id: str) -> Certificate:
+        return Certificate.from_dict(self._c._request("GET", f"/evidence/{evidence_id}/certificate").json())
+
+
+class _ProofPackagesResource:
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def list(self) -> list[ProofPackage]:
+        return [ProofPackage.from_dict(p) for p in self._c._request("GET", "/proof-packages").json()]
+
+    def get(self, proof_package_id: str) -> ProofPackage:
+        return ProofPackage.from_dict(self._c._request("GET", f"/proof-packages/{proof_package_id}").json())
+
+    def download_archive(self, proof_package_id: str) -> bytes:
+        """The verifiable ZIP (manifest + PDF + RFC 3161 token) — validate
+        it offline with evidnox-verify."""
+        return self._c._request("GET", f"/proof-packages/{proof_package_id}/archive").content
+
+
+class _TripsResource:
+    """Evidence about trips an external system operates. Schema helpers
+    only — never an operational trip client (§25/§108)."""
+
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def create_case(self, *, external_trip_reference: str, source_system: str, **extra: Any) -> TripCase:
+        body = {"external_trip_reference": external_trip_reference, "source_system": source_system, **extra}
+        return TripCase.from_dict(self._c._request("POST", "/trip-evidence/cases", json=body).json())
+
+    def get_case(self, case_id: str) -> TripCase:
+        return TripCase.from_dict(self._c._request("GET", f"/trip-evidence/cases/{case_id}").json())
+
+    def ingest_event(
+        self, case_id: str, *, external_event_reference: str, event_type: str, occurred_at: str, **extra: Any
+    ) -> dict[str, Any]:
+        body = {
+            "external_event_reference": external_event_reference,
+            "event_type": event_type,
+            "occurred_at": occurred_at,
+            **extra,
+        }
+        return self._c._request("POST", f"/trip-evidence/cases/{case_id}/events", json=body).json()
+
+    def validate(self, case_id: str) -> dict[str, Any]:
+        return self._c._request("POST", f"/trip-evidence/cases/{case_id}/validate").json()

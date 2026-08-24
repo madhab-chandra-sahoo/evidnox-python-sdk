@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evidnox"
+version = "0.1.0"
+description = "Official Python SDK for the Evidnox Evidence API — turn an event into a verifiable evidence record."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["httpx>=0.27"]
+
+[project.urls]
+Homepage = "https://evidnox.com/developers"
+Documentation = "https://evidnox.com/developers/quickstart"
+
+[tool.setuptools.packages.find]
+include = ["evidnox*"]

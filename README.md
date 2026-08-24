@@ -1,0 +1,32 @@
+# evidnox — Python SDK
+
+The Evidence API: turn an event into a verifiable evidence record.
+
+```python
+from evidnox import Evidnox
+
+client = Evidnox(api_key="evx_test_…", organization_id="…")
+
+record = client.evidence.create(
+    project_id="…", evidence_type_id="…",
+    title="Site visit — order 8812",
+    event_type="service.completed",
+    payload={"order": "8812", "filters_replaced": 2},
+    idempotency_key="order-8812-visit-1",   # reuse YOUR key to make retries safe
+)
+run = client.evidence.verify(record.id)
+for result in run.results:
+    print(result.rule_name, result.status, result.reason)
+```
+
+- One dependency (`httpx`); Python 3.10+.
+- Structured exceptions carrying the API's stable error `code` and
+  `request_id` (`docs/api.md`) — branch on class/code, never message text.
+- Retries only where safe: network errors and 429, on GETs and on POSTs
+  that carry an Idempotency-Key.
+- Verification is deterministic and explained — a `VerificationRun` is a
+  status plus per-rule reasons, never a bare confidence number.
+- Trip helpers ingest evidence about trips **your** system operates;
+  there is no booking/dispatch/routing client here by design.
+
+Docs: https://evidnox.com/developers/quickstart · conventions: `docs/api.md`.

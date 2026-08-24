@@ -1,0 +1,140 @@
+"""SDK unit tests over httpx.MockTransport — no network, no server."""
+
+import json
+
+import httpx
+import pytest
+
+from evidnox import Evidnox, NotFoundError, PlanLimitError, RateLimitedError, ValidationError
+
+
+def make_client(handler):  # type: ignore[no-untyped-def]
+    return Evidnox(
+        "evx_test_k", "org-1", base_url="https://api.test/api/v1", transport=httpx.MockTransport(handler)
+    )
+
+
+def test_create_sends_auth_idempotency_and_parses_typed_model() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["headers"] = request.headers
+        seen["body"] = json.loads(request.content)
+        assert request.url.path == "/api/v1/evidence"
+        return httpx.Response(
+            201,
+            json={
+                "id": "e1",
+                "public_id": "EVX-ACME-2026-000001",
+                "title": "T",
+                "status": "DRAFT",
+                "payload_hash": "ab" * 32,
+                "event_type": "x.y",
+                "created_at": "2026-08-24T00:00:00Z",
+                "a_future_field": {"the_sdk": "must tolerate additive fields"},
+            },
+        )
+
+    with make_client(handler) as client:
+        record = client.evidence.create(
+            project_id="p", evidence_type_id="t", title="T", payload={"k": 1}, idempotency_key="my-key"
+        )
+    assert record.public_id == "EVX-ACME-2026-000001"
+    assert record.payload_hash == "ab" * 32
+    assert record.raw["a_future_field"]["the_sdk"] == "must tolerate additive fields"
+    assert seen["headers"]["x-api-key"] == "evx_test_k"
+    assert seen["headers"]["x-organization-id"] == "org-1"
+    assert seen["headers"]["idempotency-key"] == "my-key"
+    assert seen["body"]["source"] == "api"
+
+
+def test_create_generates_an_idempotency_key_when_omitted() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["idempotency-key"].startswith("evidnox-py-")
+        return httpx.Response(201, json={"id": "e", "public_id": "E", "title": "T", "status": "DRAFT"})
+
+    with make_client(handler) as client:
+        client.evidence.create(project_id="p", evidence_type_id="t", title="T")
+
+
+def test_errors_map_to_typed_exceptions_with_codes() -> None:
+    responses = iter(
+        [
+            httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "Evidence not found", "request_id": "r1"}}),
+            httpx.Response(402, json={"error": {"code": "PLAN_LIMIT_EXCEEDED", "message": "limit", "request_id": "r2"}}),
+            httpx.Response(422, json={"detail": [{"loc": ["body", "title"], "msg": "Field required"}]}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return next(responses)
+
+    with make_client(handler) as client:
+        with pytest.raises(NotFoundError) as e1:
+            client.evidence.get("nope")
+        assert e1.value.code == "NOT_FOUND" and e1.value.request_id == "r1"
+        with pytest.raises(PlanLimitError) as e2:
+            client.evidence.get("x")
+        assert e2.value.status == 402
+        with pytest.raises(ValidationError) as e3:
+            client.evidence.get("y")
+        assert "Field required" in e3.value.message
+
+
+def test_429_is_retried_on_gets_and_raises_when_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import evidnox.client as client_mod
+
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": {"code": "RATE_LIMITED", "message": "slow down"}})
+        return httpx.Response(200, json={"id": "e", "public_id": "E", "title": "T", "status": "DRAFT"})
+
+    with make_client(handler) as client:
+        assert client.evidence.get("e").id == "e"
+    assert calls["n"] == 3
+
+    calls["n"] = 0
+
+    def always_429(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, json={"error": {"code": "RATE_LIMITED", "message": "slow down"}})
+
+    with make_client(always_429) as client, pytest.raises(RateLimitedError):
+        client.evidence.get("e")
+    assert calls["n"] == 4  # initial + 3 retries
+
+
+def test_plain_posts_are_never_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    import evidnox.client as client_mod
+
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, json={"error": {"code": "RATE_LIMITED", "message": "x"}})
+
+    with make_client(handler) as client, pytest.raises(RateLimitedError):
+        client.evidence.verify("e1")  # POST without an idempotency key
+    assert calls["n"] == 1
+
+
+def test_verification_run_is_explained_not_a_bare_score() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            201,
+            json={
+                "resulting_status": "REQUIRES_REVIEW",
+                "verification_score": 60,
+                "results": [{"rule_name": "required_evidence", "status": "FAIL", "reason": "No files uploaded."}],
+            },
+        )
+
+    with make_client(handler) as client:
+        run = client.evidence.verify("e1")
+    assert run.resulting_status == "REQUIRES_REVIEW"
+    assert run.results[0].reason == "No files uploaded."
