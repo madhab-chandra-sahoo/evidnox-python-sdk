@@ -184,3 +184,31 @@ def test_no_signing_secret_means_no_signature_header() -> None:
 
     with make_client(handler) as client:
         client.evidence.list()
+
+
+def test_list_follows_cursor_pagination_to_completion() -> None:
+    # Two full pages then a short page — the SDK must return all three
+    # batches, forwarding X-Next-Cursor as ?cursor= each hop (EVX-005).
+    pages = {
+        None: (["e1", "e2"], "cur-e2"),
+        "cur-e2": (["e3", "e4"], "cur-e4"),
+        "cur-e4": (["e5"], None),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/evidence"
+        cursor = request.url.params.get("cursor")
+        ids, next_cursor = pages[cursor]
+        body = [
+            {
+                "id": i, "organization_id": "org-1", "public_id": f"EVX-{i}", "title": i,
+                "status": "REQUIRES_REVIEW", "created_at": "x", "updated_at": "x",
+            }
+            for i in ids
+        ]
+        headers = {"X-Next-Cursor": next_cursor} if next_cursor else {}
+        return httpx.Response(200, json=body, headers=headers)
+
+    with make_client(handler) as client:
+        result = client.evidence.list()
+    assert [e.id for e in result] == ["e1", "e2", "e3", "e4", "e5"]

@@ -110,6 +110,22 @@ class Evidnox:
                 raise errors.for_response(response.status_code, body, _retry_after(response))
             return response
 
+    def _paginate(self, path: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Follow server cursor pagination (X-Next-Cursor) to completion.
+        A 25-page ceiling (25 x 200 = 5000) guards against a runaway loop."""
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(25):
+            page_params = dict(params or {})
+            if cursor:
+                page_params["cursor"] = cursor
+            resp = self._request("GET", path, params=page_params or None)
+            items.extend(resp.json())
+            cursor = resp.headers.get("X-Next-Cursor")
+            if not cursor:
+                break
+        return items
+
     def _send(
         self,
         method: str,
@@ -182,9 +198,7 @@ class _EvidenceResource:
         return Evidence.from_dict(self._c._request("GET", f"/evidence/{evidence_id}").json())
 
     def list(self, **params: Any) -> list[Evidence]:
-        data = self._c._request("GET", "/evidence", params=params or None).json()
-        items = data["items"] if isinstance(data, dict) and "items" in data else data
-        return [Evidence.from_dict(e) for e in items]
+        return [Evidence.from_dict(e) for e in self._c._paginate("/evidence", params or None)]
 
     def verify(self, evidence_id: str) -> VerificationRun:
         return VerificationRun.from_dict(self._c._request("POST", f"/evidence/{evidence_id}/verify").json())
@@ -206,7 +220,7 @@ class _ProofPackagesResource:
         self._c = client
 
     def list(self) -> list[ProofPackage]:
-        return [ProofPackage.from_dict(p) for p in self._c._request("GET", "/proof-packages").json()]
+        return [ProofPackage.from_dict(p) for p in self._c._paginate("/proof-packages")]
 
     def get(self, proof_package_id: str) -> ProofPackage:
         return ProofPackage.from_dict(self._c._request("GET", f"/proof-packages/{proof_package_id}").json())
