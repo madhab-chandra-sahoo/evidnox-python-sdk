@@ -26,7 +26,7 @@ from typing import Any
 import httpx
 
 from . import errors
-from .models import Certificate, Evidence, ProofPackage, TripCase, VerificationRun
+from .models import Certificate, Evidence, EvidenceShare, ProofPackage, TripCase, VerificationRun
 
 DEFAULT_BASE_URL = "https://evidnox.com/api/v1"
 _RETRIES = 3
@@ -55,13 +55,15 @@ class Evidnox:
             headers={
                 "X-API-Key": api_key,
                 "X-Organization-Id": organization_id,
-                "User-Agent": "evidnox-python/0.2.0",
+                "User-Agent": "evidnox-python/0.3.0",
             },
         )
         self.evidence = _EvidenceResource(self)
         self.certificates = _CertificatesResource(self)
         self.proof_packages = _ProofPackagesResource(self)
         self.trips = _TripsResource(self)
+        self.shares = _SharesResource(self)
+        self.retention = _RetentionResource(self)
 
     def close(self) -> None:
         self._http.close()
@@ -258,3 +260,68 @@ class _TripsResource:
 
     def validate(self, case_id: str) -> dict[str, Any]:
         return self._c._request("POST", f"/trip-evidence/cases/{case_id}/validate").json()
+
+
+class _SharesResource:
+    """Secure client sharing (docs/evidence-sharing.md): an explicitly
+    scoped, expiring, revocable disclosure grant for a party outside the
+    organization. Needs the `evidence_share:read`/`:write` scopes."""
+
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def create(
+        self,
+        evidence_id: str,
+        *,
+        label: str | None = None,
+        file_ids: list[str] | None = None,
+        expires_in: str = "7d",
+        send_to: str | None = None,
+        idempotency_key: str | None = None,
+        **disclosure: Any,
+    ) -> EvidenceShare:
+        """Returns the share INCLUDING its URL — shown once, never
+        retrievable again (the server stores only a hash of the token).
+        Disclosure flags (include_description, location_disclosure, …)
+        pass through as keyword arguments; everything sensitive defaults
+        to private server-side."""
+        body = {
+            "expires_in": expires_in,
+            **({"label": label} if label is not None else {}),
+            **({"file_ids": file_ids} if file_ids is not None else {}),
+            **({"send_to": send_to} if send_to is not None else {}),
+            **disclosure,
+        }
+        headers = {"Idempotency-Key": idempotency_key or f"evidnox-py-{uuid.uuid4()}"}
+        return EvidenceShare.from_dict(
+            self._c._request("POST", f"/evidence/{evidence_id}/shares", json=body, headers=headers).json()
+        )
+
+    def list(self) -> list[EvidenceShare]:
+        return [EvidenceShare.from_dict(s) for s in self._c._paginate("/shares")]
+
+    def list_for_evidence(self, evidence_id: str) -> list[EvidenceShare]:
+        return [EvidenceShare.from_dict(s) for s in self._c._paginate(f"/evidence/{evidence_id}/shares")]
+
+    def get(self, share_id: str) -> EvidenceShare:
+        return EvidenceShare.from_dict(self._c._request("GET", f"/shares/{share_id}").json())
+
+    def update(self, share_id: str, **changes: Any) -> EvidenceShare:
+        return EvidenceShare.from_dict(self._c._request("PATCH", f"/shares/{share_id}", json=changes).json())
+
+    def revoke(self, share_id: str) -> EvidenceShare:
+        """Immediate for all future requests. Cannot recall what a
+        recipient already downloaded — no method here claims otherwise."""
+        return EvidenceShare.from_dict(self._c._request("POST", f"/shares/{share_id}/revoke", json={}).json())
+
+
+class _RetentionResource:
+    def __init__(self, client: Evidnox) -> None:
+        self._c = client
+
+    def status(self) -> dict[str, Any]:
+        """The organization's retention position: the policy in force and
+        its source, lifecycle counts, next expiry, and what is blocked
+        from purge because issued proof depends on it."""
+        return self._c._request("GET", "/evidence/retention").json()

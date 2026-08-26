@@ -212,3 +212,89 @@ def test_list_follows_cursor_pagination_to_completion() -> None:
     with make_client(handler) as client:
         result = client.evidence.list()
     assert [e.id for e in result] == ["e1", "e2", "e3", "e4", "e5"]
+
+
+def test_share_create_is_idempotent_and_returns_the_url_once() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["headers"] = request.headers
+        seen["body"] = json.loads(request.content)
+        assert request.url.path == "/api/v1/evidence/e1/shares"
+        return httpx.Response(
+            201,
+            json={
+                "id": "s1",
+                "evidence_id": "e1",
+                "label": "Northstar",
+                "expires_at": "2026-09-03T00:00:00Z",
+                "effective_expires_at": "2026-09-03T00:00:00Z",
+                "revoked_at": None,
+                "availability": "ACTIVE",
+                "opened_count": 0,
+                "share_url": "https://evidnox.com/share/tok",
+            },
+        )
+
+    with make_client(handler) as client:
+        share = client.shares.create(
+            "e1", label="Northstar", file_ids=["f1"], include_description=True, expires_in="7d"
+        )
+    assert seen["headers"]["Idempotency-Key"].startswith("evidnox-py-")
+    assert seen["body"]["file_ids"] == ["f1"]
+    assert seen["body"]["include_description"] is True
+    assert share.share_url == "https://evidnox.com/share/tok"
+    assert share.availability == "ACTIVE"
+
+
+def test_share_revoke_is_a_plain_post_and_never_retried() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, json={"error": "slow down"}, headers={"Retry-After": "1"})
+
+    with make_client(handler) as client:
+        with pytest.raises(RateLimitedError):
+            client.shares.revoke("s1")
+    # No Idempotency-Key on revoke → exactly one attempt (revoking twice is
+    # a server-side conflict, so a blind retry would surface a confusing 409).
+    assert calls["n"] == 1
+
+
+def test_retention_status_returns_the_raw_read_model() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/evidence/retention"
+        return httpx.Response(
+            200,
+            json={"policy_days": 365, "policy_source": "organization", "blocked_count": 0},
+        )
+
+    with make_client(handler) as client:
+        status = client.retention.status()
+    assert status["policy_source"] == "organization"
+
+
+def test_webhook_signature_verification_accepts_any_v1_and_rejects_stale() -> None:
+    import hashlib
+    import hmac as hmac_mod
+
+    from evidnox.webhooks import verify_signature
+
+    secret, previous = "whsec_new", "whsec_old"
+    body = b'{"event":"evidence.verified"}'
+    ts = 1_756_200_000
+
+    def sig(s: str) -> str:
+        return hmac_mod.new(s.encode(), f"{ts}.{body.decode()}".encode(), hashlib.sha256).hexdigest()
+
+    # Rotation grace: header carries new AND previous — either secret verifies.
+    header = f"t={ts},v1={sig(secret)},v1={sig(previous)}"
+    assert verify_signature(secret, header, body, now=ts)
+    assert verify_signature(previous, header, body, now=ts)
+    assert not verify_signature("whsec_wrong", header, body, now=ts)
+    # Replay guard: same header outside the tolerance window.
+    assert not verify_signature(secret, header, body, now=ts + 301)
+    # Malformed input returns False, never raises.
+    assert not verify_signature(secret, "gibberish", body, now=ts)
+    assert not verify_signature(secret, "t=abc,v1=00", body, now=ts)

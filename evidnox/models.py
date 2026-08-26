@@ -123,3 +123,42 @@ class TripCase:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TripCase:
         return cls(**_pick(data, "id", "external_trip_reference", "source_system", "trip_status", "validation_status"), raw=data)
+
+
+@dataclass
+class EvidenceShare:
+    """An external disclosure grant (docs/evidence-sharing.md).
+
+    `share_url` is present ONLY on the object returned by `shares.create`
+    — the server stores just a SHA-256 of the token, so it can never be
+    read back. A lost link means revoke and create another.
+    """
+
+    id: str
+    evidence_id: str
+    label: str | None
+    expires_at: str | None
+    effective_expires_at: str | None
+    revoked_at: str | None
+    availability: str | None
+    opened_count: int | None
+    share_url: str | None
+    raw: dict[str, Any] = field(repr=False, default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EvidenceShare:
+        return cls(
+            **_pick(
+                data,
+                "id",
+                "evidence_id",
+                "label",
+                "expires_at",
+                "effective_expires_at",
+                "revoked_at",
+                "availability",
+                "opened_count",
+                "share_url",
+            ),
+            raw=data,
+        )
