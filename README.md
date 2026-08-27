@@ -19,6 +19,15 @@ for result in run.results:
     print(result.rule_name, result.status, result.reason)
 ```
 
+## Install
+
+Registry publication (PyPI) is pending; install straight from GitHub:
+
+```bash
+pip install "evidnox @ git+https://github.com/madhab-chandra-sahoo/evidnox-python-sdk.git@v0.3.0"
+```
+
+
 - One dependency (`httpx`); Python 3.10+.
 - Structured exceptions carrying the API's stable error `code` and
   `request_id` (`docs/api.md`) — branch on class/code, never message text.
@@ -33,3 +42,11 @@ for result in run.results:
   HMAC-signed automatically (timestamp, method, path+query, body).
 
 Docs: https://evidnox.com/developers/quickstart · conventions: `docs/api.md`.
+
+---
+
+This repository is published from the Evidnox monorepo's `sdk/python`
+tree; the SDK contract shared with the PHP and Node SDKs lives there
+(`docs/developers/sdk-contract.md`). Issues and pull requests are
+welcome here. Sibling SDKs: [PHP](https://github.com/madhab-chandra-sahoo/evidnox-php-sdk) ·
+[Node.js](https://github.com/madhab-chandra-sahoo/evidnox-node-sdk).
